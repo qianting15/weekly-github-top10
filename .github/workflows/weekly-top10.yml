@@ -42,6 +42,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DRY_RUN: ${{ github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.dry_run) }}
+          ARGOS_CHUNK_TYPE: MINISBD
         run: python scripts/build_weekly.py
       - name: Publish files
         if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
@@ -53,6 +54,7 @@ jobs:
             echo 'No changes to publish.'
             exit 0
           fi
-          git commit -m "Publish GitHub weekly top 10 for $(TZ=Asia/Shanghai date +%F)"
+          ISSUE_DATE=$(python -c "from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; d=datetime.now(ZoneInfo('Asia/Shanghai')).date(); print((d - timedelta(days=(d.weekday() + 1) % 7)).isoformat())")
+          git commit -m "Publish GitHub weekly top 10 for ${ISSUE_DATE}"
           git push
 

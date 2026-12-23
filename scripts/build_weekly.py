@@ -10,7 +10,7 @@ import html
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -18,10 +18,29 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+# Argos packages still ship legacy Stanza checkpoints that current PyTorch
+# cannot load. MiniSBD is Argos Translate's supported fallback splitter.
+os.environ.setdefault("ARGOS_CHUNK_TYPE", "MINISBD")
+
 
 TRENDING_URL = "https://github.com/trending?since=weekly"
 GITHUB_API = "https://api.github.com"
 ROOT = Path(__file__).resolve().parents[1]
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+# GitHub Trending has no pagination; language lists supply more weekly rows
+# when the overall page cannot fill ten licensed repositories.
+FALLBACK_LANGUAGES = (
+    "python",
+    "javascript",
+    "typescript",
+    "java",
+    "go",
+    "rust",
+    "c++",
+    "c",
+    "shell",
+    "html",
+)
 REPO_PATTERN = re.compile(r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$")
 WEEKLY_PATTERN = re.compile(r"([\d,]+)\s+stars?\s+this\s+week", re.I)
 CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
@@ -93,16 +112,46 @@ def get_json(session: requests.Session, url: str) -> dict:
     return response.json()
 
 
-def fetch_candidates(session: requests.Session) -> list[Candidate]:
-    response = session.get(TRENDING_URL, timeout=30)
+def shanghai_now() -> datetime:
+    return datetime.now(SHANGHAI)
+
+
+def issue_date_for(captured: datetime) -> date:
+    """Return the Sunday that owns this weekly cycle in Asia/Shanghai."""
+    local_date = captured.astimezone(SHANGHAI).date()
+    return local_date - timedelta(days=(local_date.weekday() + 1) % 7)
+
+
+def publication_issue_date(
+    captured: datetime, dry_run: bool, event_name: str | None = None
+) -> date:
+    issue_date = issue_date_for(captured)
+    if dry_run:
+        return issue_date
+    local_date = captured.astimezone(SHANGHAI).date()
+    if local_date == issue_date:
+        return issue_date
+    if (event_name or "") == "schedule":
+        return issue_date
+    raise RuntimeError("Publication is limited to Sunday in Asia/Shanghai")
+
+
+def report_path(issue_date: date | str) -> Path:
+    stamp = issue_date if isinstance(issue_date, str) else issue_date.isoformat()
+    return ROOT / "reports" / f"{stamp}.md"
+
+
+def trending_sources() -> list[str]:
+    urls = [TRENDING_URL]
+    for language in FALLBACK_LANGUAGES:
+        urls.append(f"https://github.com/trending/{quote(language)}?since=weekly")
+    return urls
+
+
+def fetch_trending_page(session: requests.Session, url: str) -> list[Candidate]:
+    response = session.get(url, timeout=30)
     response.raise_for_status()
-    candidates = parse_trending(response.text)
-    if len(candidates) < 10:
-        raise RuntimeError(
-            f"GitHub Trending yielded only {len(candidates)} rows with weekly-star counts; "
-            "the page structure may have changed. Nothing was published."
-        )
-    return candidates
+    return parse_trending(response.text)
 
 
 def install_translation_models(directions: set[tuple[str, str]]) -> None:
@@ -143,15 +192,31 @@ def source_language(description: str) -> str | None:
     return "en"
 
 
-def fetch_projects(session: requests.Session, candidates: list[Candidate]) -> tuple[list[Project], list[str]]:
-    selected: list[tuple[Candidate, dict, str]] = []
-    skipped: list[str] = []
-    directions: set[tuple[str, str]] = set()
+def consider_candidates(
+    session: requests.Session,
+    candidates: list[Candidate],
+    selected: list[tuple[Candidate, dict, str]],
+    skipped: list[str],
+    seen: set[str],
+    directions: set[tuple[str, str]],
+) -> None:
     for candidate in candidates:
         if len(selected) == 10:
-            break
+            return
+        key = candidate.full_name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
         try:
             metadata = get_json(session, f"{GITHUB_API}/repos/{candidate.full_name}")
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in (403, 429):
+                raise RuntimeError(
+                    "GitHub API rate limit or authentication failed while verifying repositories"
+                ) from exc
+            skipped.append(f"{candidate.full_name}: metadata unavailable ({type(exc).__name__})")
+            continue
         except requests.RequestException as exc:
             skipped.append(f"{candidate.full_name}: metadata unavailable ({type(exc).__name__})")
             continue
@@ -172,10 +237,44 @@ def fetch_projects(session: requests.Session, candidates: list[Candidate]) -> tu
             continue
         selected.append((candidate, metadata, description))
         directions.add(("zh", "en") if source_language(description) == "zh" else ("en", "zh"))
+
+
+def collect_eligible(
+    session: requests.Session,
+) -> tuple[list[tuple[Candidate, dict, str]], list[str], set[tuple[str, str]]]:
+    selected: list[tuple[Candidate, dict, str]] = []
+    skipped: list[str] = []
+    seen: set[str] = set()
+    directions: set[tuple[str, str]] = set()
+    parsed_rows = 0
+    for index, url in enumerate(trending_sources()):
+        try:
+            page_candidates = fetch_trending_page(session, url)
+        except requests.RequestException:
+            if index == 0:
+                raise
+            continue
+        parsed_rows += len(page_candidates)
+        consider_candidates(session, page_candidates, selected, skipped, seen, directions)
+        if len(selected) == 10:
+            break
+    if parsed_rows == 0:
+        raise RuntimeError(
+            "GitHub Trending yielded no rows with weekly-star counts; "
+            "the page structure may have changed. Nothing was published."
+        )
     if len(selected) != 10:
         raise RuntimeError(
             f"Only {len(selected)} eligible repositories found; skipped: " + "; ".join(skipped)
         )
+    return selected, skipped, directions
+
+
+def translate_selected(
+    selected: list[tuple[Candidate, dict, str]],
+    skipped: list[str],
+    directions: set[tuple[str, str]],
+) -> tuple[list[Project], list[str]]:
     install_translation_models(directions)
     projects: list[Project] = []
     for candidate, metadata, description in selected:
@@ -239,8 +338,10 @@ def render_svg(projects: list[Project], issue_date: str) -> str:
     )
 
 
-def render_report(projects: list[Project], skipped: list[str], captured: datetime) -> str:
-    date = captured.date().isoformat()
+def render_report(
+    projects: list[Project], skipped: list[str], captured: datetime, issue_date: str | None = None
+) -> str:
+    date = issue_date or captured.date().isoformat()
     lines = [
         f"# GitHub 本周热门开源项目十选 / GitHub Weekly Open Source Top 10 — {date}",
         "",
@@ -313,15 +414,18 @@ def update_readme(readme: str, issue_date: str) -> str:
 
 
 def main() -> None:
-    captured = datetime.now(ZoneInfo("Asia/Shanghai"))
+    captured = shanghai_now()
     dry_run = os.getenv("DRY_RUN", "false").lower() == "true"
-    if captured.weekday() != 6 and not dry_run:
-        raise RuntimeError("Publication is limited to Sunday in Asia/Shanghai")
+    event_name = os.getenv("GITHUB_EVENT_NAME", "")
+    issue = publication_issue_date(captured, dry_run, event_name)
+    date = issue.isoformat()
+    if not dry_run and captured.date() != issue and report_path(date).exists():
+        print(f"{date} report already published; skipping delayed duplicate run")
+        return
     session = http_session()
-    candidates = fetch_candidates(session)
-    projects, skipped = fetch_projects(session, candidates)
-    date = captured.date().isoformat()
-    report = render_report(projects, skipped, captured)
+    selected, skipped, directions = collect_eligible(session)
+    projects, skipped = translate_selected(selected, skipped, directions)
+    report = render_report(projects, skipped, captured, date)
     svg = render_svg(projects, date)
     if dry_run:
         print(f"Dry run: {len(projects)} projects; {len(skipped)} skipped; {len(report)} report characters")
